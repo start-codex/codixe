@@ -102,5 +102,5 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             --repo "${GITHUB_REPOSITORY}" \
             --title "Codixe ${GITHUB_REF_NAME}" \
-            --notes "Primera versión ejecutable. Cifra abre, edita texto y formato, y todavía no calcula fórmulas. Ver CHANGELOG.md." \
+            --notes "First executable release. Cifra opens, edits text and formatting, and does not calculate formulas yet. See CHANGELOG.md." \
             dist/*

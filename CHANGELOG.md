@@ -2,12 +2,12 @@
 
 ## 0.1.0 - 2026-12-23
 
-Primera versión ejecutable de Codixe. Incluye Cifra, la hoja de cálculo.
+First executable release of Codixe. It includes Cifra, the spreadsheet.
 
-- Grilla virtual con los límites de una hoja de cálculo: 1.048.576 filas y 16.384 columnas.
-- Scroll progresivo. Cada hoja conserva su propia posición.
-- Texto, negrita, cursiva, subrayado y alineación. El texto se muestra tal como se escribe.
-- Interfaz en español e inglés.
-- Binarios para macOS (Apple Silicon e Intel), Windows x64 y Linux x64.
+- Virtual grid with the limits of a worksheet: 1,048,576 rows and 16,384 columns.
+- Progressive scroll. Each sheet keeps its own position.
+- Text, bold, italic, underline, and alignment. Text is shown as typed.
+- Interface in Spanish and English.
+- Binaries for macOS (Apple Silicon and Intel), Windows x64, and Linux x64.
 
-Las fórmulas todavía no se calculan. El procesador de texto, las presentaciones y el resto de la suite no están en esta versión.
+Formulas are not calculated yet. The word processor, presentations, and the rest of the suite are not in this release.
