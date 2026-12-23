@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            name: macos
+            archive: cifra-macos.zip
+          - os: ubuntu-latest
+            name: linux
+            archive: cifra-linux-x86_64.tar.gz
+          - os: windows-latest
+            name: windows
+            archive: cifra-windows-x86_64.zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.name != 'macos'
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.name == 'macos'
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Linux libraries
+        if: matrix.name == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential pkg-config cmake \
+            libxkbcommon-dev libwayland-dev libvulkan-dev \
+            libxcb1-dev libx11-dev libssl-dev \
+            libfontconfig1-dev libfreetype6-dev
+
+      - name: Test
+        run: cargo test --workspace --color=never
+
+      - name: Build macOS
+        if: matrix.name == 'macos'
+        run: |
+          cargo build --release -p cifra --target aarch64-apple-darwin
+          cargo build --release -p cifra --target x86_64-apple-darwin
+          mkdir -p dist
+          lipo -create \
+            target/aarch64-apple-darwin/release/cifra \
+            target/x86_64-apple-darwin/release/cifra \
+            -output dist/cifra
+          chmod +x dist/cifra
+          ditto -c -k dist/cifra cifra-macos.zip
+
+      - name: Build Linux
+        if: matrix.name == 'linux'
+        run: |
+          cargo build --release -p cifra
+          tar -C target/release -czf cifra-linux-x86_64.tar.gz cifra
+
+      - name: Build Windows
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          cargo build --release -p cifra
+          Compress-Archive -Path target/release/cifra.exe -DestinationPath cifra-windows-x86_64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cifra-${{ matrix.name }}
+          path: ${{ matrix.archive }}
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cifra-*
+          path: dist
+          merge-multiple: true
+
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "Codixe ${GITHUB_REF_NAME}" \
+            --notes "Primera versión ejecutable. Cifra abre, edita texto y formato, y todavía no calcula fórmulas. Ver CHANGELOG.md." \
+            dist/*

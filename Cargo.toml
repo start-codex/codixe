@@ -1,0 +1,5 @@
+[workspace]
+resolver = "3"
+members = ["crates/shell", "crates/cifra"]
+# Codixe is the suite. Cifra is the spreadsheet. The other apps join this
+# workspace when they start.
