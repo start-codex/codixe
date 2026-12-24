@@ -10,9 +10,9 @@ The first release ships Cifra as a desktop application. You can type in cells, a
 
 | System | File |
 | --- | --- |
-| macOS (Apple Silicon and Intel) | [cifra-macos.zip](https://github.com/start-codex/codice/releases/download/v0.1.0/cifra-macos.zip) |
-| Windows x64 | [cifra-windows-x86_64.zip](https://github.com/start-codex/codice/releases/download/v0.1.0/cifra-windows-x86_64.zip) |
-| Linux x64 | [cifra-linux-x86_64.tar.gz](https://github.com/start-codex/codice/releases/download/v0.1.0/cifra-linux-x86_64.tar.gz) |
+| macOS (Apple Silicon and Intel) | [cifra-macos.zip](https://github.com/start-codex/codixe/releases/download/v0.1.0/cifra-macos.zip) |
+| Windows x64 | [cifra-windows-x86_64.zip](https://github.com/start-codex/codixe/releases/download/v0.1.0/cifra-windows-x86_64.zip) |
+| Linux x64 | [cifra-linux-x86_64.tar.gz](https://github.com/start-codex/codixe/releases/download/v0.1.0/cifra-linux-x86_64.tar.gz) |
 
 The binaries are unsigned. On macOS, if the system blocks the app, open it from the context menu or clear quarantine with `xattr -d com.apple.quarantine cifra`. On Linux the app needs X11 (on Wayland, XWayland) plus Vulkan, xkbcommon, and fontconfig. On Debian and Ubuntu:
 
