@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use i18n::{text, Message};
 use shell::theme::{
-    ACTIVE, CANVAS, GREEN, GREEN_DARK, GRID, HOVER, INK, LINE, MUTED, SELECTED, WHITE,
+    ACCENT, ACCENT_SOFT, ACTIVE, CANVAS, GRID, HOVER, INK, LINE, MUTED, SELECTED, WHITE,
 };
 use shell::{initial_locale, Locale};
 
@@ -812,7 +812,6 @@ impl Render for SpreadsheetApp {
             .bg(rgb(CANVAS))
             .text_color(rgb(INK))
             .text_size(px(12.))
-            .child(div().h(px(3.)).w_full().bg(rgb(GREEN)))
             .child(self.tab_strip(cx))
             .child(self.body(cx))
             .child(self.status_bar(locale, cx))
@@ -856,8 +855,10 @@ impl SpreadsheetApp {
                         .rounded_tl(px(4.))
                         .rounded_tr(px(4.))
                         .text_size(px(13.))
-                        .bg(if selected { rgb(WHITE) } else { rgb(CANVAS) })
-                        .text_color(if selected { rgb(GREEN) } else { rgb(INK) })
+                        .bg(rgb(WHITE))
+                        .text_color(if selected { rgb(ACCENT) } else { rgb(INK) })
+                        .border_b_1()
+                        .border_color(rgb(if selected { ACCENT } else { WHITE }))
                         .hover(|style| style.bg(rgb(if selected { WHITE } else { HOVER })))
                         .child(text(locale, label))
                         .on_click(move |_, window, cx| {
@@ -883,8 +884,10 @@ impl SpreadsheetApp {
             .rounded_tl(px(4.))
             .rounded_tr(px(4.))
             .text_size(px(13.))
-            .bg(rgb(if backstage { GREEN_DARK } else { GREEN }))
-            .text_color(rgb(WHITE))
+            .bg(rgb(if backstage { ACTIVE } else { WHITE }))
+            .text_color(rgb(ACCENT))
+            .border_b_1()
+            .border_color(rgb(if backstage { ACCENT } else { WHITE }))
             .child(text(locale, Message::File))
             .on_click(move |_, window, cx| {
                 entity.update(cx, |this, cx| {
@@ -933,7 +936,9 @@ impl SpreadsheetApp {
                 div()
                     .w(px(240.))
                     .h_full()
-                    .bg(rgb(GREEN))
+                    .bg(rgb(WHITE))
+                    .border_r_1()
+                    .border_color(rgb(LINE))
                     .flex()
                     .flex_col()
                     .pt(px(8.))
@@ -983,7 +988,7 @@ impl SpreadsheetApp {
         let locale = self.locale;
         div()
             .id("ribbon")
-            .h(px(92.))
+            .h(px(60.))
             .w_full()
             .bg(rgb(WHITE))
             .border_b_1()
@@ -1043,7 +1048,7 @@ impl SpreadsheetApp {
             .text_size(px(12.))
             .whitespace_nowrap()
             .bg(rgb(if active { ACTIVE } else { WHITE }))
-            .hover(|style| style.bg(rgb(if active { 0xc6e0cc } else { HOVER })))
+            .hover(|style| style.bg(rgb(if active { ACCENT_SOFT } else { HOVER })))
             .child(text(locale, item.label))
             .on_click(move |_, window, cx| {
                 entity.update(cx, |this, cx| {
@@ -1056,12 +1061,12 @@ impl SpreadsheetApp {
     fn formula_bar(&self) -> impl IntoElement {
         let (col, row) = self.selection();
         div()
-            .h(px(36.))
+            .h(px(32.))
             .flex()
             .items_center()
             .gap(px(8.))
             .px_2()
-            .bg(rgb(CANVAS))
+            .bg(rgb(WHITE))
             .border_b_1()
             .border_color(rgb(LINE))
             .child(
@@ -1085,7 +1090,7 @@ impl SpreadsheetApp {
                     .items_center()
                     .justify_center()
                     .text_size(px(13.))
-                    .text_color(rgb(0x7f6a00))
+                    .text_color(rgb(ACCENT))
                     .child("fx"),
             )
             .child(
@@ -1290,10 +1295,10 @@ impl SpreadsheetApp {
                             .rounded_tl(px(4.))
                             .rounded_tr(px(4.))
                             .whitespace_nowrap()
-                            .bg(rgb(if selected { WHITE } else { CANVAS }))
-                            .text_color(rgb(if selected { GREEN } else { INK }))
+                            .bg(rgb(WHITE))
+                            .text_color(rgb(if selected { ACCENT } else { INK }))
                             .border_t_1()
-                            .border_color(rgb(if selected { GREEN } else { CANVAS }))
+                            .border_color(rgb(if selected { ACCENT } else { WHITE }))
                             .hover(|style| style.bg(rgb(if selected { WHITE } else { HOVER })))
                             .child(label)
                             .on_click(move |_, window, cx| {
@@ -1401,9 +1406,9 @@ fn backstage_item(
         .flex()
         .items_center()
         .text_size(px(14.))
-        .text_color(rgb(WHITE))
-        .bg(rgb(if back { GREEN_DARK } else { GREEN }))
-        .hover(|style| style.bg(rgb(GREEN_DARK)))
+        .text_color(rgb(if back { ACCENT } else { INK }))
+        .bg(rgb(WHITE))
+        .hover(|style| style.bg(rgb(HOVER)))
         .child(label)
         .on_click(move |_, window, cx| {
             entity.update(cx, |this, cx| {
@@ -1430,11 +1435,11 @@ fn heading_box(width: f32, height: f32, label: String, selected: bool) -> impl I
         .flex()
         .items_center()
         .justify_center()
-        .bg(rgb(if selected { GREEN } else { CANVAS }))
-        .text_color(rgb(if selected { WHITE } else { MUTED }))
+        .bg(rgb(WHITE))
+        .text_color(rgb(if selected { ACCENT } else { MUTED }))
         .border_r_1()
         .border_b_1()
-        .border_color(rgb(GRID))
+        .border_color(rgb(if selected { ACCENT } else { GRID }))
         .text_size(px(11.))
         .child(label)
 }
@@ -1470,7 +1475,7 @@ fn data_cell(
         .border_r_1()
         .border_b_1()
         .border_color(rgb(if selected {
-            GREEN
+            ACCENT
         } else if gridlines {
             GRID
         } else {
