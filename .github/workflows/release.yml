@@ -19,7 +19,9 @@ jobs:
           - os: macos-latest
             name: macos
             archive: cifra-macos.zip
-          - os: ubuntu-latest
+          # ubuntu-latest links libm at glibc 2.43. 22.04 keeps the binary
+          # runnable on glibc 2.35 and newer, including Ubuntu 24.04.
+          - os: ubuntu-22.04
             name: linux
             archive: cifra-linux-x86_64.tar.gz
           - os: windows-latest

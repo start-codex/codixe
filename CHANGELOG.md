@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1 - 2026-12-23
+
+- Linux binary is built on Ubuntu 22.04 and runs on glibc 2.35 or newer. The 0.1.0 build required glibc 2.43 and did not start on Ubuntu 24.04.
+
 ## 0.1.0 - 2026-12-23
 
 First executable release of Codixe. It includes Cifra, the spreadsheet.
