@@ -80,6 +80,14 @@ pub enum Message {
     NameBox,
     CommitEdit,
     CancelEdit,
+    Undo,
+    Redo,
+    DeleteSheet,
+    DeleteSheetTitle,
+    DeleteSheetBody,
+    Delete,
+    Cancel,
+    RenameSheet,
 }
 
 pub fn text(locale: Locale, message: Message) -> &'static str {
@@ -166,6 +174,14 @@ fn english(message: Message) -> &'static str {
         Message::NameBox => "Name box",
         Message::CommitEdit => "Enter",
         Message::CancelEdit => "Cancel",
+        Message::Undo => "Undo",
+        Message::Redo => "Redo",
+        Message::DeleteSheet => "Delete sheet",
+        Message::DeleteSheetTitle => "Delete this sheet?",
+        Message::DeleteSheetBody => "This sheet has content. Delete it?",
+        Message::Delete => "Delete",
+        Message::Cancel => "Cancel",
+        Message::RenameSheet => "Rename sheet",
     }
 }
 
@@ -246,6 +262,14 @@ fn spanish(message: Message) -> &'static str {
         Message::NameBox => "Cuadro de nombres",
         Message::CommitEdit => "Intro",
         Message::CancelEdit => "Cancelar",
+        Message::Undo => "Deshacer",
+        Message::Redo => "Rehacer",
+        Message::DeleteSheet => "Eliminar hoja",
+        Message::DeleteSheetTitle => "¿Eliminar esta hoja?",
+        Message::DeleteSheetBody => "Esta hoja tiene contenido. ¿Eliminarla?",
+        Message::Delete => "Eliminar",
+        Message::Cancel => "Cancelar",
+        Message::RenameSheet => "Cambiar nombre de la hoja",
     }
 }
 
@@ -268,6 +292,14 @@ mod tests {
         assert_ne!(
             text(Locale::English, Message::FormulaPlaceholder),
             text(Locale::Spanish, Message::FormulaPlaceholder)
+        );
+        assert_eq!(text(Locale::English, Message::Undo), "Undo");
+        assert_eq!(text(Locale::Spanish, Message::Undo), "Deshacer");
+        assert_eq!(text(Locale::English, Message::DeleteSheet), "Delete sheet");
+        assert_eq!(text(Locale::Spanish, Message::DeleteSheet), "Eliminar hoja");
+        assert_ne!(
+            text(Locale::English, Message::DeleteSheetBody),
+            text(Locale::Spanish, Message::DeleteSheetBody)
         );
     }
 }
