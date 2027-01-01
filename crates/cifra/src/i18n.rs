@@ -88,6 +88,10 @@ pub enum Message {
     Delete,
     Cancel,
     RenameSheet,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    FillHandle,
 }
 
 pub fn text(locale: Locale, message: Message) -> &'static str {
@@ -182,6 +186,10 @@ fn english(message: Message) -> &'static str {
         Message::Delete => "Delete",
         Message::Cancel => "Cancel",
         Message::RenameSheet => "Rename sheet",
+        Message::ZoomIn => "Zoom in",
+        Message::ZoomOut => "Zoom out",
+        Message::ZoomReset => "Reset zoom",
+        Message::FillHandle => "Fill handle",
     }
 }
 
@@ -270,6 +278,10 @@ fn spanish(message: Message) -> &'static str {
         Message::Delete => "Eliminar",
         Message::Cancel => "Cancelar",
         Message::RenameSheet => "Cambiar nombre de la hoja",
+        Message::ZoomIn => "Acercar",
+        Message::ZoomOut => "Alejar",
+        Message::ZoomReset => "Restablecer zoom",
+        Message::FillHandle => "Asa de relleno",
     }
 }
 
@@ -282,7 +294,10 @@ mod tests {
         assert_eq!(text(Locale::English, Message::Home), "Home");
         assert_eq!(text(Locale::Spanish, Message::Home), "Inicio");
         assert_eq!(text(Locale::English, Message::WindowTitle), "Book1 - Cifra");
-        assert_eq!(text(Locale::Spanish, Message::WindowTitle), "Libro1 - Cifra");
+        assert_eq!(
+            text(Locale::Spanish, Message::WindowTitle),
+            "Libro1 - Cifra"
+        );
         assert_ne!(
             text(Locale::English, Message::Unavailable),
             text(Locale::Spanish, Message::Unavailable)
@@ -297,6 +312,10 @@ mod tests {
         assert_eq!(text(Locale::Spanish, Message::Undo), "Deshacer");
         assert_eq!(text(Locale::English, Message::DeleteSheet), "Delete sheet");
         assert_eq!(text(Locale::Spanish, Message::DeleteSheet), "Eliminar hoja");
+        assert_eq!(text(Locale::English, Message::ZoomIn), "Zoom in");
+        assert_eq!(text(Locale::Spanish, Message::ZoomIn), "Acercar");
+        assert_eq!(text(Locale::English, Message::FillHandle), "Fill handle");
+        assert_eq!(text(Locale::Spanish, Message::FillHandle), "Asa de relleno");
         assert_ne!(
             text(Locale::English, Message::DeleteSheetBody),
             text(Locale::Spanish, Message::DeleteSheetBody)
