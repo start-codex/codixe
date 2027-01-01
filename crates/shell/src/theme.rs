@@ -11,6 +11,7 @@ pub const MUTED: u32 = 0x605e5c;
 pub const HOVER: u32 = 0xe1dfdd;
 pub const ACTIVE: u32 = 0xd6eadb;
 pub const SELECTED: u32 = 0xe5f3ea;
+pub const RANGE: u32 = 0xb7dcc4;
 pub const CUT: u32 = 0xc47b17;
 pub const DISABLED: u32 = 0xa19f9d;
 pub const SCROLL_TRACK: u32 = 0xe6e4e2;
