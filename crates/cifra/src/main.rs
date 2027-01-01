@@ -12,13 +12,14 @@ use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarHandle,
 use gpui_kit::component::Sizable;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Bounds, Entity, FontWeight, Pixels, Point, ScrollDelta, ScrollEvent, Size, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, application, assets, div, init,
-    open_window, point, px, rgb, size,
+    App, Bounds, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, Pixels,
+    Point, ScrollDelta, ScrollEvent, Size, Subscription, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, application, assets, div, init, open_window, point, px, rgb, size,
 };
 use i18n::{text, Message};
 use shell::theme::{
-    ACTIVE, CANVAS, GREEN, GREEN_DARK, GRID, HOVER, INK, LINE, MUTED, SELECTED, WHITE,
+    ACTIVE, CANVAS, CUT, DISABLED, GREEN, GREEN_DARK, GRID, HOVER, INK, LINE, MUTED, SCROLL_THUMB,
+    SCROLL_THUMB_ACTIVE, SCROLL_TRACK, SELECTED, WHITE,
 };
 use shell::{initial_locale, Locale};
 
@@ -595,6 +596,50 @@ fn cell_address(col: usize, row: usize) -> String {
     format!("{}{}", column_name(col), row + 1)
 }
 
+/// Parse an A1 address. Letters are the column, the trailing number is the row.
+fn parse_cell_address(input: &str) -> Option<(usize, usize)> {
+    let text = input.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let split = text
+        .char_indices()
+        .find(|(_, ch)| ch.is_ascii_digit())
+        .map(|(index, _)| index)?;
+    if split == 0 {
+        return None;
+    }
+    let (letters, digits) = text.split_at(split);
+    if !letters.chars().all(|ch| ch.is_ascii_alphabetic())
+        || !digits.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut col = 0usize;
+    for ch in letters.chars() {
+        let value = (ch.to_ascii_uppercase() as u8 - b'A' + 1) as usize;
+        col = col.checked_mul(26)?.checked_add(value)?;
+    }
+    let col = col.checked_sub(1)?;
+    let row = digits.parse::<usize>().ok()?.checked_sub(1)?;
+    if col >= SHEET_COLUMNS || row >= SHEET_ROWS {
+        return None;
+    }
+    Some((col, row))
+}
+
+fn typed_text(event: &KeyDownEvent) -> Option<String> {
+    let modifiers = &event.keystroke.modifiers;
+    if modifiers.control || modifiers.alt || modifiers.platform {
+        return None;
+    }
+    let text = event.keystroke.key_char.as_deref()?;
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(text.to_string())
+}
+
 struct SpreadsheetApp {
     locale: Locale,
     ribbon: RibbonTab,
@@ -609,19 +654,74 @@ struct SpreadsheetApp {
     clipboard: Option<Cell>,
     cut_from: Option<(usize, usize, usize)>,
     formula: Entity<InputState>,
+    name_box: Entity<InputState>,
     sheet_scroll: SheetScroll,
+    grid_focus: FocusHandle,
+    editing: bool,
+    edit_snapshot: String,
+    focus_grid: bool,
+    focus_editor: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl SpreadsheetApp {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let locale = initial_locale();
-        let formula = cx.new(|cx| InputState::new(window, cx));
-        let subscription = cx.subscribe_in(&formula, window, |this, input, event, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                let value = input.read(cx).value().to_string();
-                this.set_selected_text(value);
-                cx.notify();
+        let formula = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(text(locale, Message::FormulaPlaceholder))
+        });
+        let name_box = cx.new(|cx| InputState::new(window, cx));
+        name_box.update(cx, |state, cx| {
+            state.set_value("A1", window, cx);
+        });
+        let formula_subscription = cx.subscribe_in(&formula, window, |this, input, event, window, cx| {
+            match event {
+                InputEvent::Focus => {
+                    if !this.editing {
+                        this.begin_edit(None, window, cx);
+                    }
+                }
+                InputEvent::Change => {
+                    if this.editing {
+                        let value = input.read(cx).value().to_string();
+                        this.set_selected_text(value);
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    this.commit_edit(window, cx);
+                    this.move_selection(0, if *shift { -1 } else { 1 }, window, cx);
+                }
+                InputEvent::Blur => {}
+            }
+        });
+        let name_subscription = cx.subscribe_in(&name_box, window, |this, _, event, window, cx| {
+            match event {
+                InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                    this.jump_from_name_box(window, cx);
+                }
+                _ => {}
+            }
+        });
+        // The window root binds Tab to focus traversal and handles that action
+        // before key listeners run. Stop Tab here so the sheet can move the
+        // selection instead. The name box keeps Tab for leaving the field.
+        let window_handle = window.window_handle();
+        let tab_entity = cx.entity();
+        let tab_subscription = cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != window_handle {
+                return;
+            }
+            if event.keystroke.key != "tab" {
+                return;
+            }
+            let modifiers = event.keystroke.modifiers;
+            if modifiers.control || modifiers.alt || modifiers.platform {
+                return;
+            }
+            let owns_tab = tab_entity.read(cx).owns_tab(window, cx);
+            if owns_tab {
+                cx.stop_propagation();
             }
         });
         let app = Self {
@@ -638,8 +738,14 @@ impl SpreadsheetApp {
             clipboard: None,
             cut_from: None,
             formula,
+            name_box,
             sheet_scroll: SheetScroll::new(),
-            _subscriptions: vec![subscription],
+            grid_focus: cx.focus_handle(),
+            editing: false,
+            edit_snapshot: String::new(),
+            focus_grid: true,
+            focus_editor: false,
+            _subscriptions: vec![formula_subscription, name_subscription, tab_subscription],
         };
         window.set_window_title(text(locale, Message::WindowTitle));
         app
@@ -680,15 +786,208 @@ impl SpreadsheetApp {
         self.formula.update(cx, |state, cx| {
             state.set_value(text, window, cx);
         });
+        self.sync_name_box(window, cx);
+    }
+
+    fn sync_name_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (col, row) = self.selection();
+        let address = cell_address(col, row);
+        self.name_box.update(cx, |state, cx| {
+            state.set_value(address, window, cx);
+        });
     }
 
     fn select(&mut self, col: usize, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing {
+            self.commit_edit(window, cx);
+        }
+        let col = col.min(SHEET_COLUMNS - 1);
+        let row = row.min(SHEET_ROWS - 1);
         let sheet = &mut self.sheets[self.active_sheet];
         sheet.selected_col = col;
         sheet.selected_row = row;
         self.notice = Notice::Ready;
         self.write_formula_bar(window, cx);
+        self.reveal_selection();
+        self.focus_grid = true;
         cx.notify();
+    }
+
+    fn begin_edit(&mut self, replacement: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing {
+            self.edit_snapshot = self.selected_cell().text;
+            self.editing = true;
+        }
+        if let Some(text) = replacement {
+            self.set_selected_text(text.clone());
+            self.formula.update(cx, |state, cx| {
+                state.set_value(text, window, cx);
+            });
+        }
+        self.focus_editor = true;
+        self.focus_grid = false;
+        cx.notify();
+    }
+
+    fn commit_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing {
+            return;
+        }
+        let value = self.formula.read(cx).value().to_string();
+        self.set_selected_text(value);
+        self.editing = false;
+        self.edit_snapshot.clear();
+        self.write_formula_bar(window, cx);
+        cx.notify();
+    }
+
+    fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing {
+            self.focus_grid = true;
+            cx.notify();
+            return;
+        }
+        let snapshot = self.edit_snapshot.clone();
+        self.set_selected_text(snapshot);
+        self.editing = false;
+        self.edit_snapshot.clear();
+        self.write_formula_bar(window, cx);
+        self.focus_grid = true;
+        self.focus_editor = false;
+        cx.notify();
+    }
+
+    fn move_selection(&mut self, dcol: isize, drow: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing {
+            self.commit_edit(window, cx);
+        }
+        let (col, row) = self.selection();
+        let next_col = col.saturating_add_signed(dcol).min(SHEET_COLUMNS - 1);
+        let next_row = row.saturating_add_signed(drow).min(SHEET_ROWS - 1);
+        self.select(next_col, next_row, window, cx);
+    }
+
+    fn reveal_selection(&self) {
+        let (col, row) = self.selection();
+        let (scroll_x, scroll_y, view_w, view_h) = self.sheet_scroll.origin();
+        if view_w < 1. || view_h < 1. {
+            return;
+        }
+        let left = col as f64 * CELL_WIDTH as f64;
+        let top = row as f64 * CELL_HEIGHT as f64;
+        let right = left + CELL_WIDTH as f64;
+        let bottom = top + CELL_HEIGHT as f64;
+        let mut dx = 0.;
+        let mut dy = 0.;
+        if left < scroll_x {
+            dx = left - scroll_x;
+        } else if right > scroll_x + view_w {
+            dx = right - (scroll_x + view_w);
+        }
+        if top < scroll_y {
+            dy = top - scroll_y;
+        } else if bottom > scroll_y + view_h {
+            dy = bottom - (scroll_y + view_h);
+        }
+        if dx != 0. || dy != 0. {
+            self.sheet_scroll.scroll_by(dx, dy);
+        }
+    }
+
+    fn owns_tab(&self, window: &Window, cx: &App) -> bool {
+        !self.backstage && !self.name_box.focus_handle(cx).is_focused(window)
+    }
+
+    fn jump_from_name_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.name_box.read(cx).value().to_string();
+        if let Some((col, row)) = parse_cell_address(&typed) {
+            self.select(col, row, window, cx);
+        } else {
+            self.sync_name_box(window, cx);
+            self.focus_grid = true;
+            cx.notify();
+        }
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.backstage {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let name_focused = self.name_box.focus_handle(cx).is_focused(window);
+        let formula_focused = self.formula.focus_handle(cx).is_focused(window);
+
+        if key == "escape" {
+            if name_focused {
+                self.sync_name_box(window, cx);
+                self.focus_grid = true;
+                cx.notify();
+            } else {
+                self.cancel_edit(window, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        if name_focused {
+            if key == "enter" {
+                self.jump_from_name_box(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        // The formula field already emits PressEnter. Handling Enter here as
+        // well would move the selection twice.
+        if key == "enter" && !formula_focused {
+            self.commit_edit(window, cx);
+            let delta = if event.keystroke.modifiers.shift { -1 } else { 1 };
+            self.move_selection(0, delta, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if key == "tab" || key == "Tab" {
+            self.commit_edit(window, cx);
+            let delta = if event.keystroke.modifiers.shift { -1 } else { 1 };
+            self.move_selection(delta, 0, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // Keys typed before the editor receives focus would otherwise be lost.
+        if self.editing && !formula_focused {
+            if let Some(text) = typed_text(event) {
+                let mut value = self.formula.read(cx).value().to_string();
+                value.push_str(&text);
+                self.set_selected_text(value.clone());
+                self.formula.update(cx, |state, cx| {
+                    state.set_value(value, window, cx);
+                });
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        // While the formula field has focus, arrows and typing stay in the field.
+        if formula_focused {
+            return;
+        }
+
+        match key {
+            "left" => self.move_selection(-1, 0, window, cx),
+            "right" => self.move_selection(1, 0, window, cx),
+            "up" => self.move_selection(0, -1, window, cx),
+            "down" => self.move_selection(0, 1, window, cx),
+            _ => {
+                if let Some(text) = typed_text(event) {
+                    self.begin_edit(Some(text), window, cx);
+                    cx.stop_propagation();
+                }
+                return;
+            }
+        }
+        cx.stop_propagation();
     }
 
     fn apply(&mut self, command: CommandId, window: &mut Window, cx: &mut Context<Self>) {
@@ -709,10 +1008,17 @@ impl SpreadsheetApp {
             CommandId::ToggleItalic => self.update_selected(|cell| cell.italic = !cell.italic),
             CommandId::ToggleUnderline => self.update_selected(|cell| cell.underline = !cell.underline),
             CommandId::Align(align) => self.update_selected(|cell| cell.align = align),
-            CommandId::ToggleFormulaBar => self.show_formula_bar = !self.show_formula_bar,
+            CommandId::ToggleFormulaBar => {
+                self.show_formula_bar = !self.show_formula_bar;
+                if self.editing {
+                    self.focus_editor = true;
+                } else {
+                    self.focus_grid = true;
+                }
+            }
             CommandId::ToggleGridlines => self.show_gridlines = !self.show_gridlines,
             CommandId::ToggleHeadings => self.show_headings = !self.show_headings,
-            CommandId::SetLocale(locale) => self.set_locale(locale, window),
+            CommandId::SetLocale(locale) => self.set_locale(locale, window, cx),
             CommandId::AddSheet => self.add_sheet(window, cx),
             CommandId::Unavailable => self.notice = Notice::Unavailable,
         }
@@ -720,6 +1026,9 @@ impl SpreadsheetApp {
     }
 
     fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing {
+            self.commit_edit(window, cx);
+        }
         let Some(cell) = self.clipboard.clone() else {
             self.notice = Notice::Unavailable;
             return;
@@ -740,13 +1049,19 @@ impl SpreadsheetApp {
         self.write_formula_bar(window, cx);
     }
 
-    fn set_locale(&mut self, locale: Locale, window: &mut Window) {
+    fn set_locale(&mut self, locale: Locale, window: &mut Window, cx: &mut Context<Self>) {
         self.locale = locale;
         self.notice = Notice::Ready;
         window.set_window_title(text(locale, Message::WindowTitle));
+        self.formula.update(cx, |state, cx| {
+            state.set_placeholder(text(locale, Message::FormulaPlaceholder), window, cx);
+        });
     }
 
     fn add_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing {
+            self.commit_edit(window, cx);
+        }
         let number = self.next_sheet_number;
         self.next_sheet_number += 1;
         self.sheets.push(Sheet::new(number));
@@ -764,6 +1079,9 @@ impl SpreadsheetApp {
     fn open_sheet(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.sheets.len() {
             return;
+        }
+        if self.editing {
+            self.commit_edit(window, cx);
         }
         activate_sheet(
             &mut self.sheets,
@@ -803,15 +1121,39 @@ impl SpreadsheetApp {
 }
 
 impl Render for SpreadsheetApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus_editor {
+            self.focus_editor = false;
+            let handle = self.formula.focus_handle(cx);
+            window.on_next_frame(move |window, cx| {
+                window.focus(&handle, cx);
+            });
+        } else if self.focus_grid {
+            self.focus_grid = false;
+            let handle = self.grid_focus.clone();
+            window.on_next_frame(move |window, cx| {
+                window.focus(&handle, cx);
+            });
+        }
         let locale = self.locale;
+        let entity = cx.entity();
         div()
+            .id("cifra")
+            .track_focus(&self.grid_focus)
             .flex()
             .flex_col()
             .size_full()
             .bg(rgb(CANVAS))
             .text_color(rgb(INK))
             .text_size(px(12.))
+            .capture_key_down({
+                let entity = entity.clone();
+                move |event, window, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.on_key(event, window, cx);
+                    });
+                }
+            })
             .child(div().h(px(3.)).w_full().bg(rgb(GREEN)))
             .child(self.tab_strip(cx))
             .child(self.body(cx))
@@ -907,7 +1249,7 @@ impl SpreadsheetApp {
             .min_h(px(0.))
             .bg(rgb(WHITE))
             .child(self.ribbon_view(cx))
-            .when(self.show_formula_bar, |this| this.child(self.formula_bar()))
+            .when(self.show_formula_bar, |this| this.child(self.formula_bar(cx)))
             .child(self.grid(cx))
             .child(self.sheet_tabs(cx))
             .into_any_element()
@@ -1032,8 +1374,9 @@ impl SpreadsheetApp {
 
     fn ribbon_button(&self, item: &Item, locale: Locale, entity: Entity<Self>) -> impl IntoElement {
         let command = item.command;
-        let active = self.command_active(command);
-        div()
+        let unavailable = command == CommandId::Unavailable;
+        let active = !unavailable && self.command_active(command);
+        let button = div()
             .id(item.id)
             .h(px(26.))
             .px(px(8.))
@@ -1043,23 +1386,31 @@ impl SpreadsheetApp {
             .text_size(px(12.))
             .whitespace_nowrap()
             .bg(rgb(if active { ACTIVE } else { WHITE }))
-            .hover(|style| style.bg(rgb(if active { 0xc6e0cc } else { HOVER })))
-            .child(text(locale, item.label))
-            .on_click(move |_, window, cx| {
-                entity.update(cx, |this, cx| {
-                    this.apply(command, window, cx);
-                });
-                window.refresh();
-            })
+            .text_color(rgb(if unavailable { DISABLED } else { INK }))
+            .child(text(locale, item.label));
+        if unavailable {
+            button
+        } else {
+            button
+                .hover(|style| style.bg(rgb(if active { 0xc6e0cc } else { HOVER })))
+                .on_click(move |_, window, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.apply(command, window, cx);
+                    });
+                    window.refresh();
+                })
+        }
     }
 
-    fn formula_bar(&self) -> impl IntoElement {
-        let (col, row) = self.selection();
+    fn formula_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let locale = self.locale;
+        let entity = cx.entity();
+        let editing = self.editing;
         div()
             .h(px(36.))
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(6.))
             .px_2()
             .bg(rgb(CANVAS))
             .border_b_1()
@@ -1067,20 +1418,40 @@ impl SpreadsheetApp {
             .child(
                 div()
                     .id("name-box")
-                    .w(px(96.))
+                    .w(px(108.))
                     .h(px(26.))
                     .flex()
                     .items_center()
-                    .justify_center()
                     .bg(rgb(WHITE))
                     .border_1()
                     .border_color(rgb(LINE))
-                    .text_size(px(12.))
-                    .child(cell_address(col, row)),
+                    .aria_label(text(locale, Message::NameBox))
+                    .child(
+                        Input::new(&self.name_box)
+                            .small()
+                            .appearance(false)
+                            .w_full(),
+                    ),
             )
+            .child(edit_button(
+                "cancel-edit",
+                "✕",
+                text(locale, Message::CancelEdit),
+                editing,
+                entity.clone(),
+                false,
+            ))
+            .child(edit_button(
+                "commit-edit",
+                "✓",
+                text(locale, Message::CommitEdit),
+                editing,
+                entity,
+                true,
+            ))
             .child(
                 div()
-                    .w(px(28.))
+                    .w(px(22.))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1097,7 +1468,7 @@ impl SpreadsheetApp {
                     .items_center()
                     .bg(rgb(WHITE))
                     .border_1()
-                    .border_color(rgb(LINE))
+                    .border_color(rgb(if editing { GREEN } else { LINE }))
                     .child(Input::new(&self.formula).small().appearance(false).w_full()),
             )
     }
@@ -1113,6 +1484,7 @@ impl SpreadsheetApp {
             .flex()
             .flex_col()
             .flex_1()
+            .w_full()
             .min_h(px(0.))
             .bg(rgb(WHITE));
         if self.show_headings {
@@ -1164,7 +1536,7 @@ impl SpreadsheetApp {
     }
 
     fn grid_body(&self, visible: &VisibleWindow, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut row = div().flex().flex_row().flex_1().min_h(px(0.));
+        let mut row = div().flex().flex_row().flex_1().w_full().min_h(px(0.));
         if self.show_headings {
             row = row.child(self.row_headings(visible));
         }
@@ -1175,8 +1547,8 @@ impl SpreadsheetApp {
                 .min_w(px(0.))
                 .min_h(px(0.))
                 .child(self.sheet_grid(visible, cx))
-                .child(Scrollbar::vertical(&self.sheet_scroll).mode(ScrollbarMode::Always))
-                .child(Scrollbar::horizontal(&self.sheet_scroll).mode(ScrollbarMode::Always)),
+                .child(sheet_scrollbar(Scrollbar::vertical(&self.sheet_scroll)))
+                .child(sheet_scrollbar(Scrollbar::horizontal(&self.sheet_scroll))),
         )
     }
 
@@ -1237,19 +1609,25 @@ impl SpreadsheetApp {
         let (selected_col, selected_row) = self.selection();
         let sheet_index = self.active_sheet;
         let show_gridlines = self.show_gridlines;
+        let edit_in_cell = self.editing && !self.show_formula_bar;
+        let cut_here = self.cut_from;
         let cells = &self.sheets[sheet_index].cells;
 
         let mut line = div().flex().flex_row();
         for col in visible.col_start..visible.col_start + visible.col_count {
             let cell = cells.get(&(col, row)).cloned().unwrap_or_default();
             let selected = col == selected_col && row == selected_row;
+            let cut = cut_here == Some((sheet_index, col, row));
             line = line.child(data_cell(
                 sheet_index,
                 col,
                 row,
                 cell,
                 selected,
+                cut,
+                edit_in_cell && selected,
                 show_gridlines,
+                self.formula.clone(),
                 entity.clone(),
             ));
         }
@@ -1304,17 +1682,20 @@ impl SpreadsheetApp {
                             })
                     })),
             )
-            .child(
+            .child({
+                let label = text(locale, Message::AddSheet);
                 div()
                     .id("add-sheet")
-                    .w(px(28.))
                     .h(px(24.))
+                    .px(px(8.))
                     .flex()
                     .items_center()
-                    .justify_center()
+                    .gap(px(4.))
                     .rounded(px(4.))
+                    .aria_label(label)
                     .hover(|style| style.bg(rgb(HOVER)))
                     .child("+")
+                    .child(label)
                     .on_click({
                         let entity = entity.clone();
                         move |_, window, cx| {
@@ -1323,14 +1704,8 @@ impl SpreadsheetApp {
                             });
                             window.refresh();
                         }
-                    }),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(MUTED))
-                    .child(text(locale, Message::Sheet)),
-            )
+                    })
+            })
     }
 
     fn status_bar(&self, locale: Locale, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1375,7 +1750,7 @@ impl SpreadsheetApp {
                                         Locale::English => Locale::Spanish,
                                         Locale::Spanish => Locale::English,
                                     };
-                                    this.set_locale(next, window);
+                                    this.set_locale(next, window, cx);
                                     cx.notify();
                                 });
                                 window.refresh();
@@ -1394,18 +1769,21 @@ fn backstage_item(
     command: CommandId,
     leaves: bool,
 ) -> impl IntoElement {
-    div()
+    let unavailable = !leaves && command == CommandId::Unavailable;
+    let item = div()
         .id(id)
         .h(px(36.))
         .px(px(18.))
         .flex()
         .items_center()
         .text_size(px(14.))
-        .text_color(rgb(WHITE))
+        .text_color(rgb(if unavailable { DISABLED } else { WHITE }))
         .bg(rgb(if back { GREEN_DARK } else { GREEN }))
-        .hover(|style| style.bg(rgb(GREEN_DARK)))
-        .child(label)
-        .on_click(move |_, window, cx| {
+        .child(label);
+    if unavailable {
+        item
+    } else {
+        item.hover(|style| style.bg(rgb(GREEN_DARK))).on_click(move |_, window, cx| {
             entity.update(cx, |this, cx| {
                 if leaves {
                     this.backstage = false;
@@ -1417,6 +1795,60 @@ fn backstage_item(
             });
             window.refresh();
         })
+    }
+}
+
+fn edit_button(
+    id: &'static str,
+    mark: &'static str,
+    label: &'static str,
+    enabled: bool,
+    entity: Entity<SpreadsheetApp>,
+    commit: bool,
+) -> impl IntoElement {
+    let mut button = div()
+        .id(id)
+        .w(px(24.))
+        .h(px(24.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .text_size(px(13.))
+        .text_color(rgb(if enabled { INK } else { DISABLED }))
+        .aria_label(label)
+        .child(mark);
+    if enabled {
+        button = button.hover(|style| style.bg(rgb(HOVER))).on_click(move |_, window, cx| {
+            entity.update(cx, |this, cx| {
+                if commit {
+                    this.commit_edit(window, cx);
+                } else {
+                    this.cancel_edit(window, cx);
+                }
+                this.focus_grid = true;
+                cx.notify();
+            });
+            window.refresh();
+        });
+    }
+    button
+}
+
+fn sheet_scrollbar(bar: Scrollbar) -> impl IntoElement {
+    bar.mode(ScrollbarMode::Always).styles(|styles| {
+        styles
+            .track(|track| track.bg(rgb(SCROLL_TRACK).into()).width(px(12.)))
+            .thumb(|thumb| {
+                thumb
+                    .bg(rgb(SCROLL_THUMB))
+                    .width(px(8.))
+                    .radius(px(4.))
+                    .min_length(px(28.))
+            })
+            .thumb_hover(|thumb| thumb.bg(rgb(SCROLL_THUMB_ACTIVE)))
+            .thumb_active(|thumb| thumb.bg(rgb(INK)))
+    })
 }
 
 fn heading_box(width: f32, height: f32, label: String, selected: bool) -> impl IntoElement {
@@ -1445,7 +1877,10 @@ fn data_cell(
     row: usize,
     cell: Cell,
     selected: bool,
+    cut: bool,
+    edit_in_cell: bool,
     gridlines: bool,
+    formula: Entity<InputState>,
     entity: Entity<SpreadsheetApp>,
 ) -> impl IntoElement {
     let mut text = div()
@@ -1458,6 +1893,7 @@ fn data_cell(
 
     let mut view = div()
         .id(("cell", (sheet * SHEET_ROWS + row) * SHEET_COLUMNS + col))
+        .relative()
         .w(px(CELL_WIDTH))
         .h(px(CELL_HEIGHT))
         .flex()
@@ -1465,17 +1901,11 @@ fn data_cell(
         .overflow_hidden()
         .px(px(4.))
         .bg(rgb(if selected { SELECTED } else { WHITE }))
-        .text_color(rgb(INK))
+        .text_color(rgb(if cut { MUTED } else { INK }))
         .text_size(px(12.))
         .border_r_1()
         .border_b_1()
-        .border_color(rgb(if selected {
-            GREEN
-        } else if gridlines {
-            GRID
-        } else {
-            WHITE
-        }));
+        .border_color(rgb(if gridlines { GRID } else { WHITE }));
 
     view = match cell.align {
         Align::Left => view.justify_start(),
@@ -1489,7 +1919,33 @@ fn data_cell(
         view = view.italic();
     }
 
-    view.child(text).on_click(move |_, window, cx| {
+    if edit_in_cell {
+        view = view.child(
+            Input::new(&formula)
+                .small()
+                .appearance(false)
+                .w_full(),
+        );
+    } else {
+        view = view.child(text);
+    }
+
+    if selected || cut {
+        let color = if cut { CUT } else { GREEN };
+        let mut ring = div()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .size_full()
+            .border_1()
+            .border_color(rgb(color));
+        if cut {
+            ring = ring.border_dashed();
+        }
+        view = view.child(ring);
+    }
+
+    view.on_click(move |_, window, cx| {
         entity.update(cx, |this, cx| {
             this.select(col, row, window, cx);
         });
@@ -1537,6 +1993,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn name_box_addresses_parse() {
+        assert_eq!(parse_cell_address("A1"), Some((0, 0)));
+        assert_eq!(parse_cell_address(" c5 "), Some((2, 4)));
+        assert_eq!(parse_cell_address("AA10"), Some((26, 9)));
+        assert_eq!(parse_cell_address("XFD1048576"), Some((SHEET_COLUMNS - 1, SHEET_ROWS - 1)));
+        assert_eq!(parse_cell_address("A0"), None);
+        assert_eq!(parse_cell_address("XFE1"), None);
+        assert_eq!(parse_cell_address("1A"), None);
+        assert_eq!(parse_cell_address(""), None);
+    }
 
     #[test]
     fn column_names_match_excel() {
