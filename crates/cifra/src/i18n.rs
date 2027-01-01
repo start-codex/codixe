@@ -75,6 +75,11 @@ pub enum Message {
     Close,
     English,
     Spanish,
+    AddSheet,
+    FormulaPlaceholder,
+    NameBox,
+    CommitEdit,
+    CancelEdit,
 }
 
 pub fn text(locale: Locale, message: Message) -> &'static str {
@@ -156,6 +161,11 @@ fn english(message: Message) -> &'static str {
         Message::Close => "Close",
         Message::English => "English",
         Message::Spanish => "Spanish",
+        Message::AddSheet => "Add sheet",
+        Message::FormulaPlaceholder => "Enter cell text",
+        Message::NameBox => "Name box",
+        Message::CommitEdit => "Enter",
+        Message::CancelEdit => "Cancel",
     }
 }
 
@@ -231,6 +241,11 @@ fn spanish(message: Message) -> &'static str {
         Message::Close => "Cerrar",
         Message::English => "Inglés",
         Message::Spanish => "Español",
+        Message::AddSheet => "Agregar hoja",
+        Message::FormulaPlaceholder => "Escribe el texto de la celda",
+        Message::NameBox => "Cuadro de nombres",
+        Message::CommitEdit => "Intro",
+        Message::CancelEdit => "Cancelar",
     }
 }
 
@@ -247,6 +262,12 @@ mod tests {
         assert_ne!(
             text(Locale::English, Message::Unavailable),
             text(Locale::Spanish, Message::Unavailable)
+        );
+        assert_eq!(text(Locale::English, Message::AddSheet), "Add sheet");
+        assert_eq!(text(Locale::Spanish, Message::AddSheet), "Agregar hoja");
+        assert_ne!(
+            text(Locale::English, Message::FormulaPlaceholder),
+            text(Locale::Spanish, Message::FormulaPlaceholder)
         );
     }
 }
