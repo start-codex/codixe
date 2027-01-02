@@ -13,10 +13,10 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarHandle, ScrollbarMode};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Bounds, CursorStyle, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollDelta, ScrollEvent, Size,
-    Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, application, assets, div,
-    init, open_window, point, px, rgb, size,
+    App, Bounds, ClipboardItem, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollDelta,
+    ScrollEvent, Size, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    application, assets, div, init, open_window, point, px, rgb, size,
 };
 use i18n::{Message, text};
 use shell::theme::{
@@ -358,6 +358,8 @@ fn fill_copies(
 struct ClipboardBlock {
     rows: Vec<Vec<Cell>>,
     cut: Option<CutMark>,
+    /// Tab-separated text last written to the system clipboard for this block.
+    tsv: String,
 }
 
 #[derive(Clone, Copy)]
@@ -1153,6 +1155,175 @@ fn write_cell(sheet: &mut Sheet, col: usize, row: usize, cell: Cell) {
     } else {
         sheet.cells.insert((col, row), cell);
     }
+}
+
+fn cell_text(cells: &HashMap<(usize, usize), Cell>, col: usize, row: usize) -> &str {
+    cells
+        .get(&(col, row))
+        .map(|cell| cell.text.as_str())
+        .unwrap_or("")
+}
+
+/// How far past `col` left-aligned text may paint. Stops at the first neighbor
+/// that has text, and never walks past `limit_col`.
+fn overflow_last_col(
+    cells: &HashMap<(usize, usize), Cell>,
+    col: usize,
+    row: usize,
+    limit_col: usize,
+) -> usize {
+    let Some(cell) = cells.get(&(col, row)) else {
+        return col;
+    };
+    if cell.text.is_empty() || cell.align != Align::Left {
+        return col;
+    }
+    let mut last = col;
+    let mut next = col + 1;
+    while next <= limit_col && next < SHEET_COLUMNS {
+        if !cell_text(cells, next, row).is_empty() {
+            break;
+        }
+        last = next;
+        next += 1;
+    }
+    last
+}
+
+/// A cell left of the viewport whose overflow still reaches `col_start`.
+fn overflow_origin_left_of(
+    cells: &HashMap<(usize, usize), Cell>,
+    col_start: usize,
+    row: usize,
+    limit_col: usize,
+) -> Option<usize> {
+    if col_start == 0 {
+        return None;
+    }
+    let mut col = col_start;
+    let mut walked = 0usize;
+    while col > 0 && walked < 64 {
+        col -= 1;
+        walked += 1;
+        if cell_text(cells, col, row).is_empty() {
+            continue;
+        }
+        let last = overflow_last_col(cells, col, row, limit_col);
+        return (last >= col_start).then_some(col);
+    }
+    None
+}
+
+fn column_span_width(width_of: impl Fn(usize) -> f32, from: usize, to: usize) -> f32 {
+    (from..=to).map(width_of).sum()
+}
+
+fn column_x_in_row(width_of: impl Fn(usize) -> f32, col: usize, col_start: usize) -> f32 {
+    if col >= col_start {
+        (col_start..col).map(width_of).sum()
+    } else {
+        -(col..col_start).map(width_of).sum::<f32>()
+    }
+}
+
+fn tsv_escape(text: &str) -> String {
+    if text.contains(['\t', '\n', '\r', '"']) {
+        let mut escaped = String::from("\"");
+        for ch in text.chars() {
+            if ch == '"' {
+                escaped.push('"');
+            }
+            escaped.push(ch);
+        }
+        escaped.push('"');
+        escaped
+    } else {
+        text.to_string()
+    }
+}
+
+fn cells_to_tsv(rows: &[Vec<Cell>]) -> String {
+    rows.iter()
+        .map(|line| {
+            line.iter()
+                .map(|cell| tsv_escape(&cell.text))
+                .collect::<Vec<_>>()
+                .join("\t")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn normalize_clipboard_text(text: &str) -> String {
+    let mut text = text.replace("\r\n", "\n").replace('\r', "\n");
+    while text.ends_with('\n') {
+        text.pop();
+    }
+    text
+}
+
+fn clipboard_text_matches(system: &str, tsv: &str) -> bool {
+    normalize_clipboard_text(system) == normalize_clipboard_text(tsv)
+}
+
+fn parse_tsv(text: &str) -> Vec<Vec<String>> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut chars = text.chars().peekable();
+    let mut in_quotes = false;
+    let mut saw_any = false;
+    while let Some(ch) = chars.next() {
+        saw_any = true;
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(ch);
+            }
+        } else if ch == '"' && field.is_empty() {
+            in_quotes = true;
+        } else if ch == '\t' {
+            row.push(std::mem::take(&mut field));
+        } else if ch == '\n' {
+            row.push(std::mem::take(&mut field));
+            rows.push(std::mem::take(&mut row));
+        } else {
+            field.push(ch);
+        }
+    }
+    if saw_any || rows.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    if text.ends_with('\n')
+        && rows.len() > 1
+        && rows
+            .last()
+            .is_some_and(|line| line.len() == 1 && line[0].is_empty())
+    {
+        rows.pop();
+    }
+    rows
+}
+
+fn plain_cells(grid: &[Vec<String>]) -> Vec<Vec<Cell>> {
+    grid.iter()
+        .map(|line| {
+            line.iter()
+                .map(|text| Cell {
+                    text: text.clone(),
+                    ..Cell::default()
+                })
+                .collect()
+        })
+        .collect()
 }
 
 fn typed_text(event: &KeyDownEvent) -> Option<String> {
@@ -2299,8 +2470,11 @@ impl SpreadsheetApp {
         if self.editing {
             self.commit_edit(window, cx);
         }
-        self.clipboard = Some(self.capture_range(None));
+        let block = self.capture_range(None);
+        cx.write_to_clipboard(ClipboardItem::new_string(block.tsv.clone()));
+        self.clipboard = Some(block);
         self.notice = Notice::Ready;
+        cx.notify();
     }
 
     fn cut_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2309,8 +2483,11 @@ impl SpreadsheetApp {
         }
         let sheet_id = self.sheets[self.active_sheet].id;
         let range = self.selected_range();
-        self.clipboard = Some(self.capture_range(Some(CutMark { sheet_id, range })));
+        let block = self.capture_range(Some(CutMark { sheet_id, range }));
+        cx.write_to_clipboard(ClipboardItem::new_string(block.tsv.clone()));
+        self.clipboard = Some(block);
         self.notice = Notice::Ready;
+        cx.notify();
     }
 
     fn capture_range(&self, cut: Option<CutMark>) -> ClipboardBlock {
@@ -2324,22 +2501,55 @@ impl SpreadsheetApp {
             }
             rows.push(line);
         }
-        ClipboardBlock { rows, cut }
+        let tsv = cells_to_tsv(&rows);
+        ClipboardBlock { rows, cut, tsv }
     }
 
     fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing {
             self.commit_edit(window, cx);
         }
-        let Some(block) = self.clipboard.clone() else {
+        let system = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .map(|text| normalize_clipboard_text(&text));
+        let own = self.clipboard.clone();
+        let use_own = match (&system, &own) {
+            (Some(text), Some(block)) => clipboard_text_matches(text, &block.tsv),
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if use_own {
+            let Some(block) = own else {
+                self.notice = Notice::Unavailable;
+                return;
+            };
+            self.paste_block(block, true, window, cx);
+            return;
+        }
+        let Some(text) = system else {
             self.notice = Notice::Unavailable;
             return;
         };
+        if let Some(clip) = &mut self.clipboard {
+            clip.cut = None;
+        }
+        let grid = parse_tsv(&text);
+        self.paste_plain(grid, window, cx);
+    }
+
+    fn paste_block(
+        &mut self,
+        block: ClipboardBlock,
+        honor_cut: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.record_undo();
         let range = self.selected_range();
         let origin_col = range.min_col;
         let origin_row = range.min_row;
-        if let Some(mark) = block.cut {
+        if honor_cut && let Some(mark) = block.cut {
             if let Some(sheet) = self
                 .sheets
                 .iter_mut()
@@ -2355,8 +2565,41 @@ impl SpreadsheetApp {
                 clip.cut = None;
             }
         }
+        self.write_block(origin_col, origin_row, &block.rows);
+        self.notice = Notice::Ready;
+        self.write_formula_bar(window, cx);
+        cx.notify();
+    }
+
+    fn paste_plain(&mut self, grid: Vec<Vec<String>>, window: &mut Window, cx: &mut Context<Self>) {
+        if grid.is_empty() {
+            self.notice = Notice::Unavailable;
+            return;
+        }
+        self.record_undo();
+        let range = self.selected_range();
+        let single = grid.len() == 1 && grid.first().is_some_and(|line| line.len() == 1);
+        if single && !range.is_single() {
+            let text = grid[0][0].clone();
+            for row in range.min_row..=range.max_row {
+                for col in range.min_col..=range.max_col {
+                    let sheet = &mut self.sheets[self.active_sheet];
+                    let mut cell = sheet.cells.get(&(col, row)).cloned().unwrap_or_default();
+                    cell.text = text.clone();
+                    write_cell(sheet, col, row, cell);
+                }
+            }
+        } else {
+            self.write_block(range.min_col, range.min_row, &plain_cells(&grid));
+        }
+        self.notice = Notice::Ready;
+        self.write_formula_bar(window, cx);
+        cx.notify();
+    }
+
+    fn write_block(&mut self, origin_col: usize, origin_row: usize, rows: &[Vec<Cell>]) {
         let sheet = &mut self.sheets[self.active_sheet];
-        for (row_offset, line) in block.rows.iter().enumerate() {
+        for (row_offset, line) in rows.iter().enumerate() {
             for (col_offset, cell) in line.iter().enumerate() {
                 let col = origin_col + col_offset;
                 let row = origin_row + row_offset;
@@ -2365,9 +2608,8 @@ impl SpreadsheetApp {
                 }
             }
         }
-        let height = block.rows.len().saturating_sub(1);
-        let width = block
-            .rows
+        let height = rows.len().saturating_sub(1);
+        let width = rows
             .first()
             .map(|line| line.len().saturating_sub(1))
             .unwrap_or(0);
@@ -2375,8 +2617,6 @@ impl SpreadsheetApp {
         sheet.anchor_row = origin_row;
         sheet.selected_col = (origin_col + width).min(SHEET_COLUMNS - 1);
         sheet.selected_row = (origin_row + height).min(SHEET_ROWS - 1);
-        self.notice = Notice::Ready;
-        self.write_formula_bar(window, cx);
     }
 
     fn set_locale(&mut self, locale: Locale, window: &mut Window, cx: &mut Context<Self>) {
@@ -3320,7 +3560,34 @@ impl SpreadsheetApp {
         let font = (12. * width_scale).clamp(8., 28.);
         let pad = (4. * width_scale).clamp(2., 10.);
 
-        let mut line = div().flex().flex_row();
+        let limit_col = (visible.col_start + visible.col_count)
+            .saturating_sub(1)
+            .min(SHEET_COLUMNS - 1);
+        let width_of = |col: usize| self.display_col_width(col);
+        let editing_cell = self.editing.then_some((selected_col, selected_row));
+
+        let mut line = div().relative().h(px(row_height)).flex().flex_row();
+        let mut overlays = Vec::new();
+        if let Some(origin) = overflow_origin_left_of(cells, visible.col_start, row, limit_col)
+            && editing_cell != Some((origin, row))
+        {
+            let last = overflow_last_col(cells, origin, row, limit_col);
+            if last > origin
+                && let Some(cell) = cells.get(&(origin, row))
+            {
+                overlays.push(overflow_overlay(
+                    column_x_in_row(width_of, origin, visible.col_start),
+                    column_span_width(width_of, origin, last),
+                    row_height,
+                    font,
+                    pad,
+                    cell.clone(),
+                    cut_mark.is_some_and(|mark| {
+                        mark.sheet_id == sheet_id && mark.range.contains(origin, row)
+                    }),
+                ));
+            }
+        }
         for col in visible.col_start..visible.col_start + visible.col_count {
             let cell = cells.get(&(col, row)).cloned().unwrap_or_default();
             let active = col == selected_col && row == selected_row;
@@ -3334,6 +3601,19 @@ impl SpreadsheetApp {
                 left: in_range && col == fill_preview.unwrap_or(range).min_col,
                 right: in_range && col == fill_preview.unwrap_or(range).max_col,
             };
+            let last = overflow_last_col(cells, col, row, limit_col);
+            let spill = last > col && editing_cell != Some((col, row));
+            if spill {
+                overlays.push(overflow_overlay(
+                    column_x_in_row(width_of, col, visible.col_start),
+                    column_span_width(width_of, col, last),
+                    row_height,
+                    font,
+                    pad,
+                    cell.clone(),
+                    cut,
+                ));
+            }
             line = line.child(data_cell(
                 sheet_index,
                 col,
@@ -3344,6 +3624,7 @@ impl SpreadsheetApp {
                 edges,
                 cut,
                 edit_in_cell && active,
+                spill,
                 show_gridlines,
                 self.display_col_width(col),
                 row_height,
@@ -3353,7 +3634,7 @@ impl SpreadsheetApp {
                 entity.clone(),
             ));
         }
-        line
+        line.children(overlays)
     }
 
     fn sheet_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3890,6 +4171,44 @@ fn range_is_single_cell(edges: RangeEdges) -> bool {
     edges.top && edges.bottom && edges.left && edges.right
 }
 
+fn overflow_overlay(
+    x: f32,
+    width: f32,
+    height: f32,
+    font: f32,
+    pad: f32,
+    cell: Cell,
+    cut: bool,
+) -> impl IntoElement {
+    let mut text = div()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .child(cell.text.clone());
+    if cell.underline && !cell.text.is_empty() {
+        text = text.underline();
+    }
+    let mut view = div()
+        .absolute()
+        .left(px(x))
+        .top(px(0.))
+        .w(px(width))
+        .h(px(height))
+        .flex()
+        .items_center()
+        .overflow_hidden()
+        .px(px(pad))
+        .text_color(rgb(if cut { MUTED } else { INK }))
+        .text_size(px(font))
+        .child(text);
+    if cell.bold {
+        view = view.font_weight(FontWeight::BOLD);
+    }
+    if cell.italic {
+        view = view.italic();
+    }
+    view
+}
+
 fn data_cell(
     sheet: usize,
     col: usize,
@@ -3900,6 +4219,7 @@ fn data_cell(
     edges: RangeEdges,
     cut: bool,
     edit_in_cell: bool,
+    hide_text: bool,
     gridlines: bool,
     width: f32,
     height: f32,
@@ -3953,7 +4273,7 @@ fn data_cell(
 
     if edit_in_cell {
         view = view.child(Input::new(&formula).small().appearance(false).w_full());
-    } else {
+    } else if !hide_text {
         view = view.child(text);
     }
 
@@ -4393,6 +4713,101 @@ mod tests {
         assert!((zoom_scale(50) - 0.5).abs() < f32::EPSILON);
         let scaled = default_cols().scaled(2.);
         assert!((scaled.size(0) - CELL_WIDTH * 2.).abs() < 0.01);
+    }
+
+    #[test]
+    fn tsv_round_trips_tabs_quotes_and_newlines() {
+        let rows = vec![
+            vec![
+                Cell {
+                    text: "Alpha".into(),
+                    ..Cell::default()
+                },
+                Cell {
+                    text: "B\travo".into(),
+                    bold: true,
+                    ..Cell::default()
+                },
+            ],
+            vec![
+                Cell {
+                    text: "say \"hi\"".into(),
+                    italic: true,
+                    ..Cell::default()
+                },
+                Cell {
+                    text: "line\nbreak".into(),
+                    ..Cell::default()
+                },
+            ],
+        ];
+        let tsv = cells_to_tsv(&rows);
+        assert_eq!(
+            tsv,
+            "Alpha\t\"B\travo\"\n\"say \"\"hi\"\"\"\t\"line\nbreak\""
+        );
+        assert_eq!(
+            parse_tsv(&tsv),
+            vec![
+                vec!["Alpha".to_string(), "B\travo".to_string()],
+                vec!["say \"hi\"".to_string(), "line\nbreak".to_string()],
+            ]
+        );
+        assert!(clipboard_text_matches(&format!("{tsv}\n"), &tsv));
+        assert!(clipboard_text_matches(&tsv.replace('\n', "\r\n"), &tsv));
+        assert!(!clipboard_text_matches("from another app", &tsv));
+    }
+
+    #[test]
+    fn paste_plain_text_splits_on_tabs_and_lines() {
+        assert_eq!(
+            parse_tsv("one\ttwo\nthree"),
+            vec![
+                vec!["one".to_string(), "two".to_string()],
+                vec!["three".to_string()],
+            ]
+        );
+        assert_eq!(parse_tsv("solo"), vec![vec!["solo".to_string()]]);
+        assert_eq!(parse_tsv(""), vec![vec![String::new()]]);
+    }
+
+    #[test]
+    fn long_text_spills_until_a_filled_neighbor() {
+        let mut cells = HashMap::new();
+        cells.insert(
+            (0, 0),
+            Cell {
+                text: "A very long heading".into(),
+                ..Cell::default()
+            },
+        );
+        assert_eq!(overflow_last_col(&cells, 0, 0, 8), 8);
+        cells.insert(
+            (2, 0),
+            Cell {
+                text: "Stop".into(),
+                ..Cell::default()
+            },
+        );
+        assert_eq!(overflow_last_col(&cells, 0, 0, 8), 1);
+        cells.insert(
+            (0, 1),
+            Cell {
+                text: "Right aligned heading".into(),
+                align: Align::Right,
+                ..Cell::default()
+            },
+        );
+        assert_eq!(overflow_last_col(&cells, 0, 1, 8), 0);
+        assert_eq!(overflow_origin_left_of(&cells, 1, 0, 8), Some(0));
+        cells.insert(
+            (3, 0),
+            Cell {
+                text: "Block".into(),
+                ..Cell::default()
+            },
+        );
+        assert_eq!(overflow_origin_left_of(&cells, 3, 0, 8), None);
     }
 
     #[test]
