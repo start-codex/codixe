@@ -92,6 +92,14 @@ pub enum Message {
     ZoomOut,
     ZoomReset,
     FillHandle,
+    SaveChangesTitle,
+    SaveChangesBody,
+    DontSave,
+    Saved,
+    Opened,
+    OpenFailed,
+    SaveFailed,
+    DialogFailed,
 }
 
 pub fn text(locale: Locale, message: Message) -> &'static str {
@@ -190,6 +198,14 @@ fn english(message: Message) -> &'static str {
         Message::ZoomOut => "Zoom out",
         Message::ZoomReset => "Reset zoom",
         Message::FillHandle => "Fill handle",
+        Message::SaveChangesTitle => "Save changes?",
+        Message::SaveChangesBody => "This workbook has unsaved changes.",
+        Message::DontSave => "Don't Save",
+        Message::Saved => "Saved",
+        Message::Opened => "Opened",
+        Message::OpenFailed => "Could not open this file",
+        Message::SaveFailed => "Could not save this file",
+        Message::DialogFailed => "Could not open the file dialog",
     }
 }
 
@@ -282,6 +298,14 @@ fn spanish(message: Message) -> &'static str {
         Message::ZoomOut => "Alejar",
         Message::ZoomReset => "Restablecer zoom",
         Message::FillHandle => "Asa de relleno",
+        Message::SaveChangesTitle => "¿Guardar los cambios?",
+        Message::SaveChangesBody => "Este libro tiene cambios sin guardar.",
+        Message::DontSave => "No guardar",
+        Message::Saved => "Guardado",
+        Message::Opened => "Abierto",
+        Message::OpenFailed => "No se pudo abrir este archivo",
+        Message::SaveFailed => "No se pudo guardar este archivo",
+        Message::DialogFailed => "No se pudo abrir el cuadro de diálogo",
     }
 }
 
@@ -319,6 +343,22 @@ mod tests {
         assert_ne!(
             text(Locale::English, Message::DeleteSheetBody),
             text(Locale::Spanish, Message::DeleteSheetBody)
+        );
+        assert_eq!(text(Locale::English, Message::Save), "Save");
+        assert_eq!(text(Locale::Spanish, Message::Save), "Guardar");
+        assert_eq!(text(Locale::English, Message::SaveAs), "Save As");
+        assert_eq!(text(Locale::Spanish, Message::SaveAs), "Guardar como");
+        assert_ne!(
+            text(Locale::English, Message::SaveChangesBody),
+            text(Locale::Spanish, Message::SaveChangesBody)
+        );
+        assert_ne!(
+            text(Locale::English, Message::DontSave),
+            text(Locale::Spanish, Message::DontSave)
+        );
+        assert_ne!(
+            text(Locale::English, Message::OpenFailed),
+            text(Locale::Spanish, Message::OpenFailed)
         );
     }
 }

@@ -2,9 +2,11 @@
 //! Cell text is stored and shown as typed. Nothing here evaluates a formula.
 
 mod i18n;
+mod workbook;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -14,9 +16,9 @@ use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarHandle,
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Bounds, ClipboardItem, CursorStyle, Entity, FocusHandle, Focusable, FontWeight,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollDelta,
-    ScrollEvent, Size, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    application, assets, div, init, open_window, point, px, rgb, size,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathPromptOptions, Pixels, Point,
+    ScrollDelta, ScrollEvent, Size, Subscription, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, application, assets, div, init, open_window, point, px, rgb, size,
 };
 use i18n::{Message, text};
 use shell::theme::{
@@ -431,6 +433,11 @@ enum CommandId {
     Undo,
     Redo,
     Zoom,
+    NewWorkbook,
+    OpenWorkbook,
+    SaveWorkbook,
+    SaveWorkbookAs,
+    CloseWorkbook,
     Unavailable,
 }
 
@@ -438,6 +445,18 @@ enum CommandId {
 enum Notice {
     Ready,
     Unavailable,
+    Saved,
+    Opened,
+    OpenFailed,
+    SaveFailed,
+    DialogFailed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingFile {
+    Open,
+    New,
+    Close,
 }
 
 struct Item {
@@ -1373,6 +1392,11 @@ struct SpreadsheetApp {
     focus_editor: bool,
     zoom: u16,
     zoom_dialog: bool,
+    file_path: Option<PathBuf>,
+    dirty: bool,
+    unsaved: Option<PendingFile>,
+    after_save: Option<PendingFile>,
+    file_busy: bool,
     grid_drag: Option<GridDrag>,
     fill_source: Option<CellRange>,
     fill_cells: HashMap<(usize, usize), Cell>,
@@ -1514,6 +1538,11 @@ impl SpreadsheetApp {
             focus_editor: false,
             zoom: 100,
             zoom_dialog: false,
+            file_path: None,
+            dirty: false,
+            unsaved: None,
+            after_save: None,
+            file_busy: false,
             grid_drag: None,
             fill_source: None,
             fill_cells: HashMap::new(),
@@ -1525,7 +1554,13 @@ impl SpreadsheetApp {
                 tab_subscription,
             ],
         };
-        window.set_window_title(text(locale, Message::WindowTitle));
+        let close_view = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            close_view
+                .update(cx, |this, cx| this.request_close(window, cx))
+                .unwrap_or(true)
+        });
+        app.refresh_title(window);
         app
     }
 
@@ -1594,6 +1629,7 @@ impl SpreadsheetApp {
             self.undo.remove(0);
         }
         self.redo.clear();
+        self.dirty = true;
     }
 
     fn restore(&mut self, entry: HistoryEntry, window: &mut Window, cx: &mut Context<Self>) {
@@ -1638,6 +1674,7 @@ impl SpreadsheetApp {
             return;
         };
         self.redo.push(self.snapshot());
+        self.dirty = true;
         self.restore(previous, window, cx);
     }
 
@@ -1649,6 +1686,7 @@ impl SpreadsheetApp {
             return;
         };
         self.undo.push(self.snapshot());
+        self.dirty = true;
         self.restore(next, window, cx);
     }
 
@@ -1720,6 +1758,7 @@ impl SpreadsheetApp {
                 self.undo.remove(0);
             }
             self.redo.clear();
+            self.dirty = true;
         } else {
             self.pending_edit = None;
         }
@@ -1856,7 +1895,7 @@ impl SpreadsheetApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.confirm_delete.is_some() {
+        if self.confirm_delete.is_some() || self.unsaved.is_some() {
             return;
         }
         self.selecting = true;
@@ -1947,7 +1986,7 @@ impl SpreadsheetApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.confirm_delete.is_some() || self.zoom_dialog {
+        if self.confirm_delete.is_some() || self.unsaved.is_some() || self.zoom_dialog {
             return;
         }
         if self.editing {
@@ -1971,7 +2010,7 @@ impl SpreadsheetApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.confirm_delete.is_some() || self.zoom_dialog {
+        if self.confirm_delete.is_some() || self.unsaved.is_some() || self.zoom_dialog {
             return;
         }
         if self.editing {
@@ -1989,7 +2028,7 @@ impl SpreadsheetApp {
     }
 
     fn begin_fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.confirm_delete.is_some() || self.zoom_dialog {
+        if self.confirm_delete.is_some() || self.unsaved.is_some() || self.zoom_dialog {
             return;
         }
         if self.editing {
@@ -2103,6 +2142,7 @@ impl SpreadsheetApp {
             self.undo.remove(0);
         }
         self.redo.clear();
+        self.dirty = true;
     }
 
     fn apply_fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2169,6 +2209,7 @@ impl SpreadsheetApp {
         !self.backstage
             && self.renaming.is_none()
             && self.confirm_delete.is_none()
+            && self.unsaved.is_none()
             && !self.zoom_dialog
             && !self.name_box.focus_handle(cx).is_focused(window)
     }
@@ -2197,11 +2238,36 @@ impl SpreadsheetApp {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        let command_key = modifiers.control || modifiers.platform;
+        if command_key && self.unsaved.is_none() && self.confirm_delete.is_none() {
+            let file_command = match key {
+                "n" => Some(CommandId::NewWorkbook),
+                "o" => Some(CommandId::OpenWorkbook),
+                "s" if modifiers.shift => Some(CommandId::SaveWorkbookAs),
+                "s" => Some(CommandId::SaveWorkbook),
+                _ => None,
+            };
+            if let Some(command) = file_command {
+                self.apply(command, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if self.unsaved.is_some() {
+            if key == "escape" {
+                self.cancel_unsaved(window, cx);
+                cx.stop_propagation();
+            } else if key == "enter" {
+                self.save_then_continue(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.backstage {
             return;
         }
-        let key = event.keystroke.key.as_str();
-        let modifiers = event.keystroke.modifiers;
         let name_focused = self.name_box.focus_handle(cx).is_focused(window);
         let formula_focused = self.formula.focus_handle(cx).is_focused(window);
         let rename_focused = self.rename.focus_handle(cx).is_focused(window);
@@ -2272,7 +2338,6 @@ impl SpreadsheetApp {
             return;
         }
 
-        let command_key = modifiers.control || modifiers.platform;
         if command_key && !formula_focused {
             match key {
                 "z" if modifiers.shift => self.redo(window, cx),
@@ -2412,6 +2477,16 @@ impl SpreadsheetApp {
             CommandId::Zoom => {
                 self.zoom_dialog = true;
                 self.notice = Notice::Ready;
+            }
+            CommandId::NewWorkbook => self.request_new(window, cx),
+            CommandId::OpenWorkbook => self.request_open(window, cx),
+            CommandId::SaveWorkbook => self.request_save(window, cx),
+            CommandId::SaveWorkbookAs => self.request_save_as(window, cx),
+            CommandId::CloseWorkbook => {
+                if !self.request_close(window, cx) {
+                    return;
+                }
+                window.remove_window();
             }
             CommandId::Unavailable => self.notice = Notice::Unavailable,
         }
@@ -2622,7 +2697,7 @@ impl SpreadsheetApp {
     fn set_locale(&mut self, locale: Locale, window: &mut Window, cx: &mut Context<Self>) {
         self.locale = locale;
         self.notice = Notice::Ready;
-        window.set_window_title(text(locale, Message::WindowTitle));
+        self.refresh_title(window);
         self.formula.update(cx, |state, cx| {
             state.set_placeholder(text(locale, Message::FormulaPlaceholder), window, cx);
         });
@@ -2888,7 +2963,426 @@ impl SpreadsheetApp {
         match self.notice {
             Notice::Ready => text(self.locale, Message::Ready),
             Notice::Unavailable => text(self.locale, Message::Unavailable),
+            Notice::Saved => text(self.locale, Message::Saved),
+            Notice::Opened => text(self.locale, Message::Opened),
+            Notice::OpenFailed => text(self.locale, Message::OpenFailed),
+            Notice::SaveFailed => text(self.locale, Message::SaveFailed),
+            Notice::DialogFailed => text(self.locale, Message::DialogFailed),
         }
+    }
+
+    fn document_name(&self) -> String {
+        if let Some(path) = &self.file_path
+            && let Some(name) = path.file_name()
+        {
+            return name.to_string_lossy().into_owned();
+        }
+        text(self.locale, Message::WindowTitle)
+            .split(" - ")
+            .next()
+            .unwrap_or("Book1")
+            .to_string()
+    }
+
+    fn window_title(&self) -> String {
+        let name = self.document_name();
+        if self.dirty {
+            format!("{name}* - Cifra")
+        } else {
+            format!("{name} - Cifra")
+        }
+    }
+
+    fn refresh_title(&self, window: &mut Window) {
+        window.set_window_title(&self.window_title());
+    }
+
+    fn dialog_directory(&self) -> PathBuf {
+        if let Some(path) = &self.file_path
+            && let Some(parent) = path.parent()
+            && parent.is_dir()
+        {
+            return parent.to_path_buf();
+        }
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_dir())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn suggested_name(&self) -> String {
+        if let Some(path) = &self.file_path
+            && let Some(name) = path.file_name()
+        {
+            return name.to_string_lossy().into_owned();
+        }
+        format!("{}.{}", self.document_name(), workbook::EXTENSION)
+    }
+
+    fn prepare_document_change(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing {
+            self.commit_edit(window, cx);
+        }
+        if self.renaming.is_some() {
+            self.commit_rename(window, cx);
+        }
+    }
+
+    fn request_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_busy || self.unsaved.is_some() {
+            return;
+        }
+        self.prepare_document_change(window, cx);
+        if self.dirty {
+            self.unsaved = Some(PendingFile::New);
+            self.backstage = false;
+            cx.notify();
+            return;
+        }
+        self.reset_workbook(window, cx);
+    }
+
+    fn request_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_busy || self.unsaved.is_some() {
+            return;
+        }
+        self.prepare_document_change(window, cx);
+        if self.dirty {
+            self.unsaved = Some(PendingFile::Open);
+            self.backstage = false;
+            cx.notify();
+            return;
+        }
+        self.start_open_dialog(window, cx);
+    }
+
+    fn request_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_busy || self.unsaved.is_some() {
+            return;
+        }
+        self.prepare_document_change(window, cx);
+        if let Some(path) = self.file_path.clone() {
+            self.write_workbook(path, window, cx);
+        } else {
+            self.start_save_dialog(window, cx);
+        }
+    }
+
+    fn request_save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_busy || self.unsaved.is_some() {
+            return;
+        }
+        self.prepare_document_change(window, cx);
+        self.start_save_dialog(window, cx);
+    }
+
+    /// Returns true when the window may close immediately.
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.unsaved.is_some() {
+            return false;
+        }
+        self.prepare_document_change(window, cx);
+        if self.dirty {
+            self.unsaved = Some(PendingFile::Close);
+            self.backstage = false;
+            cx.notify();
+            false
+        } else {
+            true
+        }
+    }
+
+    fn cancel_unsaved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.unsaved = None;
+        self.after_save = None;
+        self.focus_grid = true;
+        self.refresh_title(window);
+        cx.notify();
+    }
+
+    fn discard_unsaved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending = self.unsaved.take();
+        // Keep the edits, and the unsaved mark, until another file actually opens.
+        // Cancelling that dialog leaves the current workbook dirty.
+        if pending != Some(PendingFile::Open) {
+            self.dirty = false;
+        }
+        self.continue_pending(pending, window, cx);
+    }
+
+    fn save_then_continue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending = self.unsaved;
+        self.prepare_document_change(window, cx);
+        if let Some(path) = self.file_path.clone() {
+            if self.write_workbook(path, window, cx) {
+                self.unsaved = None;
+                self.continue_pending(pending, window, cx);
+            }
+        } else {
+            self.after_save = pending;
+            self.unsaved = None;
+            self.start_save_dialog(window, cx);
+        }
+    }
+
+    fn continue_pending(
+        &mut self,
+        pending: Option<PendingFile>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match pending {
+            Some(PendingFile::Open) => self.start_open_dialog(window, cx),
+            Some(PendingFile::New) => self.reset_workbook(window, cx),
+            Some(PendingFile::Close) => window.remove_window(),
+            None => {
+                self.focus_grid = true;
+                cx.notify();
+            }
+        }
+    }
+
+    fn reset_workbook(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sheets = vec![Sheet::new(1, 1)];
+        self.active_sheet = 0;
+        self.next_sheet_number = 2;
+        self.next_sheet_id = 2;
+        self.file_path = None;
+        self.dirty = false;
+        self.clear_document_ui(window, cx);
+        self.notice = Notice::Ready;
+        self.backstage = false;
+        self.refresh_title(window);
+        cx.notify();
+    }
+
+    fn adopt_workbook(
+        &mut self,
+        loaded: workbook::LoadedWorkbook,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sheets = loaded.sheets;
+        self.active_sheet = loaded.active_sheet;
+        self.next_sheet_number = loaded.next_sheet_number;
+        self.next_sheet_id = loaded.next_sheet_id;
+        self.file_path = Some(path);
+        self.dirty = false;
+        self.clear_document_ui(window, cx);
+        self.notice = Notice::Opened;
+        self.backstage = false;
+        self.refresh_title(window);
+        cx.notify();
+    }
+
+    fn clear_document_ui(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing = false;
+        self.edit_snapshot.clear();
+        self.pending_edit = None;
+        self.pending_resize = None;
+        self.selecting = false;
+        self.renaming = None;
+        self.rename_held = false;
+        self.confirm_delete = None;
+        self.drag_sheet = None;
+        self.grid_drag = None;
+        self.fill_source = None;
+        self.fill_cells.clear();
+        self.fill_to = None;
+        self.zoom_dialog = false;
+        self.undo.clear();
+        self.redo.clear();
+        self.clipboard = None;
+        save_scroll(&mut self.sheets[self.active_sheet], &self.sheet_scroll);
+        self.sheets[self.active_sheet].scroll_x = 0.;
+        self.sheets[self.active_sheet].scroll_y = 0.;
+        self.sync_metrics();
+        load_scroll(&self.sheets[self.active_sheet], &self.sheet_scroll);
+        self.write_formula_bar(window, cx);
+        self.focus_grid = true;
+    }
+
+    fn write_workbook(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match workbook::save(&path, &self.sheets, self.active_sheet) {
+            Ok(()) => {
+                self.file_path = Some(path);
+                self.dirty = false;
+                self.notice = Notice::Saved;
+                self.backstage = false;
+                self.refresh_title(window);
+                self.focus_grid = true;
+                cx.notify();
+                true
+            }
+            Err(_) => {
+                self.notice = Notice::SaveFailed;
+                self.after_save = None;
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn start_open_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_busy {
+            return;
+        }
+        self.file_busy = true;
+        self.backstage = false;
+        let prompt = text(self.locale, Message::Open).to_string();
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.file_busy = false;
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            match workbook::load(&path) {
+                                Ok(loaded) => this.adopt_workbook(loaded, path, window, cx),
+                                Err(_) => {
+                                    this.notice = Notice::OpenFailed;
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        this.focus_grid = true;
+                        cx.notify();
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        this.notice = Notice::DialogFailed;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn start_save_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_busy {
+            return;
+        }
+        self.file_busy = true;
+        self.backstage = false;
+        let directory = self.dialog_directory();
+        let suggested = self.suggested_name();
+        let receiver = cx.prompt_for_new_path(&directory, Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.file_busy = false;
+                match result {
+                    Ok(Ok(Some(path))) => {
+                        let path = workbook::with_extension(path);
+                        if this.write_workbook(path, window, cx) {
+                            let pending = this.after_save.take();
+                            if pending.is_some() {
+                                this.continue_pending(pending, window, cx);
+                            }
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        if let Some(pending) = this.after_save.take() {
+                            this.unsaved = Some(pending);
+                        }
+                        this.focus_grid = true;
+                        cx.notify();
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        if let Some(pending) = this.after_save.take() {
+                            this.unsaved = Some(pending);
+                        }
+                        this.notice = Notice::DialogFailed;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn unsaved_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity();
+        let locale = self.locale;
+        div()
+            .id("unsaved-overlay")
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui_kit::rgba(0x32313066))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .w(px(380.))
+                    .p(px(18.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .rounded(px(6.))
+                    .bg(rgb(WHITE))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .child(text(locale, Message::SaveChangesTitle)),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(MUTED))
+                            .child(text(locale, Message::SaveChangesBody)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(unsaved_button(
+                                "unsaved-cancel",
+                                text(locale, Message::Cancel),
+                                UnsavedChoice::Cancel,
+                                entity.clone(),
+                            ))
+                            .child(unsaved_button(
+                                "unsaved-discard",
+                                text(locale, Message::DontSave),
+                                UnsavedChoice::Discard,
+                                entity.clone(),
+                            ))
+                            .child(unsaved_button(
+                                "unsaved-save",
+                                text(locale, Message::Save),
+                                UnsavedChoice::Save,
+                                entity,
+                            )),
+                    ),
+            )
     }
 }
 
@@ -2916,6 +3410,7 @@ impl Render for SpreadsheetApp {
                 window.focus(&handle, cx);
             });
         }
+        self.refresh_title(window);
         let locale = self.locale;
         let entity = cx.entity();
         div()
@@ -2968,6 +3463,9 @@ impl Render for SpreadsheetApp {
             .child(self.status_bar(locale, cx))
             .when(self.confirm_delete.is_some(), |this| {
                 this.child(self.delete_dialog(cx))
+            })
+            .when(self.unsaved.is_some(), |this| {
+                this.child(self.unsaved_dialog(cx))
             })
             .when(self.zoom_dialog, |this| this.child(self.zoom_dialog(cx)))
     }
@@ -3073,12 +3571,12 @@ impl SpreadsheetApp {
         let entity = cx.entity();
         let locale = self.locale;
         let commands = [
-            (Message::New, "file-new"),
-            (Message::Open, "file-open"),
-            (Message::Save, "file-save"),
-            (Message::SaveAs, "file-save-as"),
-            (Message::Print, "file-print"),
-            (Message::Close, "file-close"),
+            (Message::New, "file-new", CommandId::NewWorkbook),
+            (Message::Open, "file-open", CommandId::OpenWorkbook),
+            (Message::Save, "file-save", CommandId::SaveWorkbook),
+            (Message::SaveAs, "file-save-as", CommandId::SaveWorkbookAs),
+            (Message::Print, "file-print", CommandId::Unavailable),
+            (Message::Close, "file-close", CommandId::CloseWorkbook),
         ];
 
         div()
@@ -3101,13 +3599,13 @@ impl SpreadsheetApp {
                         CommandId::Unavailable,
                         true,
                     ))
-                    .children(commands.map(|(label, id)| {
+                    .children(commands.map(|(label, id, command)| {
                         backstage_item(
                             id,
                             text(locale, label).to_string(),
                             false,
                             entity.clone(),
-                            CommandId::Unavailable,
+                            command,
                             false,
                         )
                     })),
@@ -3125,7 +3623,7 @@ impl SpreadsheetApp {
                         div()
                             .text_size(px(14.))
                             .text_color(rgb(MUTED))
-                            .child(text(locale, Message::WindowTitle)),
+                            .child(self.window_title()),
                     ),
             )
     }
@@ -4126,6 +4624,41 @@ fn zoom_step_button(
             });
     }
     button
+}
+
+#[derive(Clone, Copy)]
+enum UnsavedChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
+fn unsaved_button(
+    id: &'static str,
+    label: &'static str,
+    choice: UnsavedChoice,
+    entity: Entity<SpreadsheetApp>,
+) -> impl IntoElement {
+    let primary = matches!(choice, UnsavedChoice::Save);
+    div()
+        .id(id)
+        .h(px(28.))
+        .px(px(12.))
+        .flex()
+        .items_center()
+        .rounded(px(4.))
+        .bg(rgb(if primary { GREEN } else { CANVAS }))
+        .text_color(rgb(if primary { WHITE } else { INK }))
+        .hover(|style| style.bg(rgb(if primary { GREEN_DARK } else { HOVER })))
+        .child(label)
+        .on_click(move |_, window, cx| {
+            entity.update(cx, |this, cx| match choice {
+                UnsavedChoice::Save => this.save_then_continue(window, cx),
+                UnsavedChoice::Discard => this.discard_unsaved(window, cx),
+                UnsavedChoice::Cancel => this.cancel_unsaved(window, cx),
+            });
+            window.refresh();
+        })
 }
 
 fn dialog_button(
